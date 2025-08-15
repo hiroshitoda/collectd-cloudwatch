@@ -13,6 +13,7 @@ Depending on the version of collectd installed on the host we provide the follow
 """
 
 import os
+import sys
 import platform
 import re
 import shlex
@@ -70,6 +71,21 @@ DISTRIBUTION_TO_INSTALLER = {
     "Alpine Linux": APK_INSTALL_COMMAND,
 }
 
+def is_pip_installed():
+    try:
+        get_path_to_executable("pip")
+    except CalledProcessError:
+        return False
+    else:
+        return True
+
+def is_setupTools_installed():
+    try:
+        import setuptools
+    except ImportError:
+        return False
+    else:
+        return True
 
 class InstallationFailedException(Exception):
     pass
@@ -210,9 +226,14 @@ class MetadataReader(object):
     _CONNECT_TIMEOUT_IN_SECONDS = 0.3
     _RESPONSE_TIMEOUT_IN_SECONDS = 0.5
     _REQUEST_TIMEOUT = (_CONNECT_TIMEOUT_IN_SECONDS, _RESPONSE_TIMEOUT_IN_SECONDS)
+    _TOKEN_REQUEST = "latest/api/token"
+    _TOKEN_TTL_SECONDS = 21600 # 6 hours
+    _X_AWS_EC_METADATA_TOKEN = 'X-aws-ec2-metadata-token'
+    _TTL_SECONDS = "X-aws-ec2-metadata-token-ttl-seconds"
 
     def __init__(self):
         self.metadata_server = self._METADATA_SERVICE_ADDRESS
+        self.token = ""
 
     def get_region(self):
         """ Get the region value from the metadata service """
@@ -238,15 +259,58 @@ class MetadataReader(object):
         from requests import Session, codes
         from requests.adapters import HTTPAdapter
         try:
-            session = Session()
-            session.mount("http://", HTTPAdapter(max_retries=self._MAX_RETRIES))
-            result = session.get(self.metadata_server + request, timeout=self._REQUEST_TIMEOUT)
+            result = self._v2_call(request)
+            # fallback to v1
+            if not (result and result.status_code is codes.ok):
+                print("Fallback to IMDSV1")
+                result = self._v1_call(request)
+
         except Exception as e:
             raise MetadataRequestException("Cannot access metadata service. Cause: " + str(e))
+
         if result.status_code is not codes.ok:
             raise MetadataRequestException("Cannot retrieve configuration from metadata service. Status code: " + str(result.status_code))
         return str(result.text)
 
+    def _get_metadata_token(self):
+        """
+        This method retrieves token from metadata service.
+        """
+        from requests import Session, codes
+        from requests.adapters import HTTPAdapter
+        try:
+            session = Session()
+            session.mount("http://", HTTPAdapter(max_retries=self._MAX_RETRIES))
+            headers = {self._TTL_SECONDS:str(self._TOKEN_TTL_SECONDS)}
+            result = session.put(self.metadata_server + self._TOKEN_REQUEST, timeout=self._REQUEST_TIMEOUT, headers=headers)
+        except Exception as e:
+            raise MetadataRequestException("%s cannot access metadata service. url:%s, Cause: %s " %(self._get_metadata_token.__name__, self._TOKEN_REQUEST, str(e)) )
+        if result.status_code is not codes.ok:
+            raise MetadataRequestException("%s cannot retrieve configuration from metadata service. url:%s, Status code: %s"  %(self._get_metadata_token.__name__, self._TOKEN_REQUEST, str(result.status_code)))
+        return str(result.text)
+
+    def _v1_call(self, request):
+        from requests import Session, codes
+        from requests.adapters import HTTPAdapter
+        session = Session()
+        session.mount("http://", HTTPAdapter(max_retries=self._MAX_RETRIES))
+        result = session.get(self.metadata_server + request, timeout=self._REQUEST_TIMEOUT)
+        return result
+
+    def _v2_call(self, request):
+        from requests import Session, codes
+        from requests.adapters import HTTPAdapter
+        print ("Try IMDSV2")
+        try:
+            self.token = self._get_metadata_token()
+            session = Session()
+            session.mount("http://", HTTPAdapter(max_retries=self._MAX_RETRIES))
+            headers = {self._X_AWS_EC_METADATA_TOKEN:self.token}
+            result = session.get(self.metadata_server + request, timeout=self._REQUEST_TIMEOUT, headers=headers)
+            return result
+        except Exception as e:
+            print(Color.yellow("\n Failed to retrieve IMDSV2, switch to IMDSV1 explicitly."))
+            return False
 
 class MetadataRequestException(Exception):
     pass
@@ -916,7 +980,11 @@ def main():
 
     def install_plugin():
         try:
-            install_packages(SYSTEM_DEPENDENCIES)
+            # "python-pip", "python-setuptools" will pull in the python2.6 runtime 
+            # Since python with version >= 2.7 should install pip and setuptools by default, we 
+            # can ignore the system dependencies
+            if not ( is_pip_installed() and is_setupTools_installed() ):
+                install_packages(["python-pip", "python-setuptools"])
             install_python_packages(PYTHON_DEPENDENCIES)
             create_directory_structure()
             chdir(TEMP_DIRECTORY)
